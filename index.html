@@ -1,0 +1,518 @@
+
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Modelo Probit - Titanic</title>
+<script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
+<style>
+body {
+  font-family: Arial, sans-serif;
+  background: #f2f5f9;
+  color: #243247;
+  margin: 0;
+  padding: 25px;
+}
+.container {
+  max-width: 1050px;
+  margin: auto;
+}
+header {
+  background: #142d4e;
+  color: white;
+  padding: 25px;
+  border-radius: 12px;
+}
+h1 { margin-top: 0; }
+.card {
+  background: white;
+  padding: 22px;
+  margin-top: 18px;
+  border-radius: 10px;
+  box-shadow: 0 2px 8px #00000010;
+}
+button {
+  background: #1769aa;
+  color: white;
+  border: 0;
+  padding: 12px 18px;
+  border-radius: 6px;
+  cursor: pointer;
+  margin: 5px;
+}
+button:hover { background: #104c80; }
+input {
+  padding: 9px;
+  width: 90%;
+  margin: 5px 0 12px;
+  border: 1px solid #ccd5df;
+  border-radius: 5px;
+}
+label { display: block; font-weight: bold; }
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 12px;
+}
+td, th {
+  padding: 10px;
+  border-bottom: 1px solid #ddd;
+  text-align: left;
+}
+th { background: #edf2f7; }
+.result {
+  font-size: 27px;
+  color: #1769aa;
+  font-weight: bold;
+}
+small { color: #64748b; }
+#status { color: #1769aa; }
+</style>
+</head>
+
+<body>
+<div class="container">
+
+<header>
+<h1>Modelo Econométrico Probit</h1>
+<h3>Estimación de la supervivencia de los pasajeros del Titanic</h3>
+<p>Estimación por máxima verosimilitud (MLE)</p>
+</header>
+
+<div class="card">
+<h2>1. Base de datos</h2>
+<p>Fuente: repositorio GitHub - Titanic Dataset.</p>
+<button onclick="loadData()">Cargar datos y estimar modelo</button>
+<p id="status">Esperando carga de datos...</p>
+<p id="observations"></p>
+</div>
+
+<div class="card">
+<h2>2. Resultados de la estimación</h2>
+<p>Coeficientes estimados mediante máxima verosimilitud.</p>
+<div id="coefficients">Los resultados aparecerán aquí.</div>
+</div>
+
+<div class="card">
+<h2>3. Evaluación del modelo</h2>
+<div id="metrics">Pendiente de estimación.</div>
+</div>
+
+<div class="card">
+<h2>4. Simulador de probabilidad de supervivencia</h2>
+<p>Introduce las características de un pasajero.</p>
+
+<label>Clase del pasajero (1, 2 o 3)</label>
+<input id="pclass" type="number" min="1" max="3" value="1">
+
+<label>Sexo (1 = Mujer, 0 = Hombre)</label>
+<input id="sex" type="number" min="0" max="1" value="1">
+
+<label>Edad</label>
+<input id="age" type="number" min="0" max="100" value="25">
+
+<label>Hermanos o cónyuges a bordo</label>
+<input id="sibsp" type="number" min="0" value="0">
+
+<label>Padres o hijos a bordo</label>
+<input id="parch" type="number" min="0" value="0">
+
+<label>Tarifa del boleto</label>
+<input id="fare" type="number" min="0" value="80">
+
+<button onclick="predict()">Calcular probabilidad</button>
+
+<p id="prediction" class="result"></p>
+</div>
+
+<div class="card">
+<h2>5. Interpretación econométrica</h2>
+<p>
+El modelo Probit estima la probabilidad de que un pasajero
+sobreviva al Titanic. Los coeficientes representan el efecto
+de las variables explicativas sobre el índice latente de
+supervivencia.
+</p>
+<p>
+Un coeficiente positivo aumenta el índice latente y uno
+negativo lo reduce, manteniendo constantes las demás
+variables. Para interpretar cambios en probabilidades se
+deben calcular efectos marginales.
+</p>
+</div>
+
+</div>
+
+<script>
+
+// Fuente de datos de GitHub
+const URL = "https://raw.githubusercontent.com/rebeccabilbro/titanic/master/data/train.csv";
+
+let model = null;
+
+// Distribución normal estándar acumulada
+function phi(x) {
+  const a = Math.abs(x);
+  const t = 1 / (1 + 0.2316419 * a);
+  const d = 0.3989422804014327 * Math.exp(-a*a/2);
+  const p = 1 - d*t*(0.319381530 +
+    t*(-0.356563782 +
+    t*(1.781477937 +
+    t*(-1.821255978 +
+    t*1.330274429))));
+  return x >= 0 ? p : 1-p;
+}
+
+// Densidad normal estándar
+function pdf(x) {
+  return Math.exp(-x*x/2)/Math.sqrt(2*Math.PI);
+}
+
+function clamp(p) {
+  return Math.max(1e-10, Math.min(1-1e-10, p));
+}
+
+// Inversión de matrices mediante eliminación gaussiana
+function inverse(A) {
+  let n = A.length;
+  let M = A.map((r,i) =>
+    r.concat(Array.from({length:n},
+      (_,j)=>i===j?1:0)));
+
+  for(let i=0;i<n;i++) {
+    let pivot=i;
+    for(let j=i+1;j<n;j++)
+      if(Math.abs(M[j][i])>Math.abs(M[pivot][i]))
+        pivot=j;
+
+    [M[i],M[pivot]]=[M[pivot],M[i]];
+
+    if(Math.abs(M[i][i])<1e-12)
+      throw new Error("Matriz singular. No se pudo estimar.");
+
+    let d=M[i][i];
+    M[i]=M[i].map(v=>v/d);
+
+    for(let j=0;j<n;j++) {
+      if(j!==i) {
+        let f=M[j][i];
+        M[j]=M[j].map((v,k)=>v-f*M[i][k]);
+      }
+    }
+  }
+  return M.map(r=>r.slice(n));
+}
+
+// Score individual de la log-verosimilitud
+function score(eta,y) {
+  let p=clamp(phi(eta));
+  return (y-p)*pdf(eta)/(p*(1-p));
+}
+
+// Log-verosimilitud
+function logLikelihood(X,y,b) {
+  let ll=0;
+  for(let i=0;i<X.length;i++) {
+    let eta=X[i].reduce((s,v,j)=>s+v*b[j],0);
+    let p=clamp(phi(eta));
+    ll+=y[i]*Math.log(p)+(1-y[i])*Math.log(1-p);
+  }
+  return ll;
+}
+
+// Estimación Probit por Newton-Raphson
+function fitProbit(X,y) {
+  let n=X.length;
+  let k=X[0].length;
+  let b=Array(k).fill(0);
+
+  for(let iter=0;iter<100;iter++) {
+    let g=Array(k).fill(0);
+    let H=Array.from({length:k},
+      ()=>Array(k).fill(0));
+
+    for(let i=0;i<n;i++) {
+      let eta=X[i].reduce((s,v,j)=>s+v*b[j],0);
+      let p=clamp(phi(eta));
+      let s=score(eta,y[i]);
+      let h=(score(eta+0.0001,y[i])-
+             score(eta-0.0001,y[i]))/0.0002;
+
+      for(let j=0;j<k;j++) {
+        g[j]+=X[i][j]*s;
+        for(let l=0;l<k;l++)
+          H[j][l]+=X[i][j]*X[i][l]*h;
+      }
+    }
+
+    // Estabilización numérica
+    for(let j=0;j<k;j++) H[j][j]-=1e-7;
+
+    let invH=inverse(H);
+    let delta=invH.map(row =>
+      row.reduce((s,v,j)=>s+v*g[j],0));
+
+    let old=logLikelihood(X,y,b);
+    let step=1;
+    let next;
+
+    // Búsqueda de paso para mejorar la log-verosimilitud
+    while(step>1e-7) {
+      next=b.map((v,j)=>v-step*delta[j]);
+      if(logLikelihood(X,y,next)>=old-1e-9) break;
+      step*=0.5;
+    }
+
+    if(step<=1e-7) break;
+
+    let change=Math.max(...next.map(
+      (v,j)=>Math.abs(v-b[j])));
+    b=next;
+
+    if(change<1e-7) break;
+  }
+  return b;
+}
+
+// Mediana
+function median(a) {
+  let s=[...a].sort((x,y)=>x-y);
+  let n=s.length;
+  return n%2?s[(n-1)/2]:(s[n/2-1]+s[n/2])/2;
+}
+
+// Preparar observaciones y variables
+function prepare(rows) {
+  let ageValues=rows.map(r=>Number(r.Age))
+    .filter(Number.isFinite);
+  let fareValues=rows.map(r=>Number(r.Fare))
+    .filter(Number.isFinite);
+
+  let ageMedian=median(ageValues);
+  let fareMedian=median(fareValues);
+
+  return rows.map(r=>{
+    let age=Number(r.Age);
+    let fare=Number(r.Fare);
+
+    return {
+      y:Number(r.Survived),
+      x:[
+        Number(r.Pclass),
+        r.Sex==="female"?1:0,
+        Number.isFinite(age)?age:ageMedian,
+        Number(r.SibSp),
+        Number(r.Parch),
+        Number.isFinite(fare)?fare:fareMedian
+      ]
+    };
+  }).filter(r=>
+    [r.y,...r.x].every(Number.isFinite) &&
+    (r.y===0 || r.y===1)
+  );
+}
+
+// Estandarización
+function standardize(train,test) {
+  let k=train[0].x.length;
+  let means=[],sd=[];
+
+  for(let j=0;j<k;j++) {
+    let a=train.map(r=>r.x[j]);
+    let m=a.reduce((s,v)=>s+v,0)/a.length;
+    let d=Math.sqrt(a.reduce(
+      (s,v)=>s+(v-m)**2,0)/a.length);
+    means.push(m);
+    sd.push(d || 1);
+  }
+
+  function transform(rows) {
+    return rows.map(r=>[
+      1,...r.x.map((v,j)=>(v-means[j])/sd[j])
+    ]);
+  }
+
+  return {means,sd,train:transform(train),
+          test:transform(test)};
+}
+
+// Predicción
+function probability(x,b) {
+  let eta=x.reduce((s,v,j)=>s+v*b[j],0);
+  return phi(eta);
+}
+
+// Carga y estimación
+async function loadData() {
+  try {
+    document.getElementById("status").textContent=
+      "Descargando base de datos...";
+
+    const response=await fetch(URL);
+    if(!response.ok) throw new Error("Error descargando CSV");
+
+    const csv=await response.text();
+
+    const parsed=Papa.parse(csv,{
+      header:true,
+      dynamicTyping:false,
+      skipEmptyLines:true
+    });
+
+    let data=prepare(parsed.data);
+
+    // División reproducible 80/20
+    let shuffled=data.map((v,i)=>({v,i}));
+    let seed=12345;
+
+    function random() {
+      seed=(seed*1664525+1013904223)>>>0;
+      return seed/4294967296;
+    }
+
+    for(let i=shuffled.length-1;i>0;i--) {
+      let j=Math.floor(random()*(i+1));
+      [shuffled[i],shuffled[j]]=
+      [shuffled[j],shuffled[i]];
+    }
+
+    shuffled=shuffled.map(o=>o.v);
+
+    let cut=Math.floor(shuffled.length*0.8);
+    let train=shuffled.slice(0,cut);
+    let test=shuffled.slice(cut);
+
+    let scaled=standardize(train,test);
+
+    let X=scaled.train;
+    let Xt=scaled.test;
+    let y=train.map(r=>r.y);
+    let yt=test.map(r=>r.y);
+
+    document.getElementById("status").textContent=
+      "Estimando modelo Probit...";
+
+    let b=fitProbit(X,y);
+    model={b,means:scaled.means,sd:scaled.sd};
+
+    showCoefficients(b);
+    evaluate(Xt,yt,b);
+
+    document.getElementById("observations").textContent=
+      "Observaciones: "+data.length+
+      " | Entrenamiento: "+train.length+
+      " | Prueba: "+test.length;
+
+    document.getElementById("status").textContent=
+      "Modelo estimado correctamente.";
+
+  } catch(e) {
+    document.getElementById("status").textContent=
+      "Error: "+e.message+
+      ". Verifica tu conexión a internet.";
+    console.error(e);
+  }
+}
+
+// Mostrar coeficientes
+function showCoefficients(b) {
+  let names=[
+    "Constante",
+    "Clase del pasajero",
+    "Sexo (mujer = 1)",
+    "Edad",
+    "Hermanos/cónyuges",
+    "Padres/hijos",
+    "Tarifa"
+  ];
+
+  let html="<table><tr><th>Variable</th>"+
+    "<th>Coeficiente Probit</th></tr>";
+
+  names.forEach((name,i)=>{
+    html+=`<tr><td>${name}</td>
+    <td>${b[i].toFixed(5)}</td></tr>`;
+  });
+
+  html+="</table>";
+  document.getElementById("coefficients").innerHTML=html;
+}
+
+// Evaluación
+function evaluate(X,y,b) {
+  let correct=0,TP=0,TN=0,FP=0,FN=0,ll=0;
+
+  X.forEach((x,i)=>{
+    let p=clamp(probability(x,b));
+    let pred=p>=0.5?1:0;
+
+    if(pred===y[i]) correct++;
+    if(pred===1 && y[i]===1) TP++;
+    if(pred===0 && y[i]===0) TN++;
+    if(pred===1 && y[i]===0) FP++;
+    if(pred===0 && y[i]===1) FN++;
+
+    ll+=-(y[i]*Math.log(p)+
+      (1-y[i])*Math.log(1-p));
+  });
+
+  let accuracy=correct/y.length*100;
+  let precision=TP/(TP+FP)||0;
+  let recall=TP/(TP+FN)||0;
+  let f1=2*precision*recall/(precision+recall)||0;
+
+  document.getElementById("metrics").innerHTML=`
+  <table>
+  <tr><th>Indicador</th><th>Resultado</th></tr>
+  <tr><td>Exactitud (Accuracy)</td><td>${accuracy.toFixed(2)}%</td></tr>
+  <tr><td>Precisión</td><td>${(precision*100).toFixed(2)}%</td></tr>
+  <tr><td>Recall</td><td>${(recall*100).toFixed(2)}%</td></tr>
+  <tr><td>F1-Score</td><td>${(f1*100).toFixed(2)}%</td></tr>
+  <tr><td>Log-loss</td><td>${(ll/y.length).toFixed(4)}</td></tr>
+  <tr><td>Verdaderos positivos</td><td>${TP}</td></tr>
+  <tr><td>Verdaderos negativos</td><td>${TN}</td></tr>
+  <tr><td>Falsos positivos</td><td>${FP}</td></tr>
+  <tr><td>Falsos negativos</td><td>${FN}</td></tr>
+  </table>`;
+}
+
+// Simulador
+function predict() {
+  if(!model) {
+    alert("Primero debes estimar el modelo.");
+    return;
+  }
+
+  let raw=[
+    Number(document.getElementById("pclass").value),
+    Number(document.getElementById("sex").value),
+    Number(document.getElementById("age").value),
+    Number(document.getElementById("sibsp").value),
+    Number(document.getElementById("parch").value),
+    Number(document.getElementById("fare").value)
+  ];
+
+  if(!raw.every(Number.isFinite) ||
+     raw[0]<1 || raw[0]>3 ||
+     !Number.isInteger(raw[0]) ||
+     ![0,1].includes(raw[1]) ||
+     raw[2]<0 || raw[2]>100 ||
+     raw[3]<0 || raw[4]<0 ||
+     raw[5]<0) {
+    alert("Introduce valores válidos.");
+    return;
+  }
+
+  let x=[1,...raw.map((v,j)=>
+    (v-model.means[j])/model.sd[j])];
+
+  let p=probability(x,model.b);
+
+  document.getElementById("prediction").textContent=
+    "Probabilidad estimada: "+(p*100).toFixed(2)+"%";
+}
+
+</script>
+</body>
+</html>
